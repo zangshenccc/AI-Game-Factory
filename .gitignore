@@ -1,0 +1,27 @@
+# 依赖
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pip/
+.pytest_cache/
+
+# 构建产物
+frontend/dist/
+*.tsbuildinfo
+
+# 本地运行数据与缓存
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
+.idea/
+
+# 素材回收站（临时数据，不入库）
+GameAssets/.trash/
+
+# 工具临时目录
+.playwright-cli/
+unslop-work/

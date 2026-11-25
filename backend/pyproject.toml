@@ -1,0 +1,19 @@
+[project]
+name = "gameassets-backend"
+version = "1.0.0"
+description = "GameAssets 本地素材与资料管理工具后端"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.33",
+    "python-multipart>=0.0.9",
+    "pydantic>=2.7",
+    "markdown-it-py>=3.0",
+    "pillow>=11.0",
+    "openpyxl>=3.1",
+    "pypdf>=4.0",
+    "python-docx>=1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

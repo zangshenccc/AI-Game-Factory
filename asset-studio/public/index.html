@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>素材管理系统 · Asset Studio</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>📦</text></svg>">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">📦</span>
+      <div>
+        <h1>Asset Studio</h1>
+        <p>AI Game Factory 素材管理</p>
+      </div>
+    </div>
+
+    <button class="btn btn-primary btn-block" id="btnNewCategory">
+      <span>＋</span> 新建分类
+    </button>
+
+    <div class="filters">
+      <button class="filter-chip active" data-kind="">全部</button>
+      <button class="filter-chip" data-kind="image">🖼 图片</button>
+      <button class="filter-chip" data-kind="audio">🔊 音频</button>
+      <button class="filter-chip" data-kind="doc">📄 文档</button>
+      <button class="filter-chip" data-kind="other">📦 其他</button>
+    </div>
+
+    <div class="tree-wrap">
+      <h3 class="side-title">分类</h3>
+      <ul class="tree" id="tree"></ul>
+    </div>
+
+    <div class="side-foot">
+      <div class="stat-row"><span>素材总数</span><b id="statTotal">0</b></div>
+      <div class="stat-row"><span>分类数</span><b id="statCats">0</b></div>
+      <div class="stat-row"><span>占用空间</span><b id="statSize">0 B</b></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <h2 id="viewTitle">全部素材</h2>
+        <span class="count-badge" id="viewCount">0</span>
+      </div>
+      <div class="toolbar-right">
+        <input type="search" id="searchInput" placeholder="搜索名称 / 标签 / 备注…">
+        <button class="btn btn-primary" id="btnUpload">
+          <span>⬆</span> 上传素材
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="grid" id="grid"></div>
+      <div class="empty" id="empty" hidden>
+        <div class="empty-icon">📭</div>
+        <p class="empty-title">这里还没有素材</p>
+        <p class="empty-sub">上传图片、音频或文档，或先新建一个分类来组织它们</p>
+        <button class="btn btn-primary" id="btnUploadEmpty">上传第一个素材</button>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- 分类弹窗 -->
+<div class="modal-mask" id="catModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="catModalTitle">新建分类</h3>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>分类名称 <em>*</em></span>
+        <input type="text" id="catName" placeholder="例如：货物 / 烧烤食材 / UI 图标" maxlength="60">
+      </label>
+      <label class="field">
+        <span>父分类</span>
+        <select id="catParent"><option value="">（顶级分类）</option></select>
+      </label>
+      <label class="field">
+        <span>用途类型</span>
+        <select id="catKind">
+          <option value="other">通用</option>
+          <option value="image">🖼 图片</option>
+          <option value="audio">🔊 音频</option>
+          <option value="doc">📄 文档</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>备注说明</span>
+        <input type="text" id="catDesc" placeholder="可选，例如：AI 原图，需人工复检" maxlength="120">
+      </label>
+      <div class="modal-error" id="catError" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" data-close>取消</button>
+      <button class="btn btn-primary" id="catSubmit">保存分类</button>
+    </div>
+  </div>
+</div>
+
+<!-- 上传弹窗 -->
+<div class="modal-mask" id="uploadModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3>上传素材</h3>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" multiple hidden>
+        <div class="dz-icon">⬆</div>
+        <p class="dz-title">点击选择文件，或拖拽到此处</p>
+        <p class="dz-sub">支持图片、音频、文档，可一次选择多个</p>
+      </label>
+      <ul class="file-list" id="fileList"></ul>
+      <label class="field">
+        <span>归入分类</span>
+        <select id="upCategory"><option value="">（未分类）</option></select>
+      </label>
+      <label class="field">
+        <span>标签（逗号分隔）</span>
+        <input type="text" id="upTags" placeholder="例如：烤串, 食物, 已批准">
+      </label>
+      <label class="field">
+        <span>备注</span>
+        <input type="text" id="upNote" placeholder="可选，例如：来自 AI 生成，第 2 版">
+      </label>
+      <div class="modal-error" id="upError" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" data-close>取消</button>
+      <button class="btn btn-primary" id="upSubmit" disabled>开始上传</button>
+    </div>
+  </div>
+</div>
+
+<!-- 素材详情弹窗 -->
+<div class="modal-mask" id="detailModal" hidden>
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <h3 id="detailTitle">素材详情</h3>
+      <button class="icon-btn" data-close>✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="detail-preview" id="detailPreview"></div>
+      <div class="detail-meta" id="detailMeta"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="btnDetailDelete">删除素材</button>
+      <a class="btn btn-ghost" id="btnDetailDownload" download>下载原文件</a>
+      <button class="btn btn-primary" data-close>关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
