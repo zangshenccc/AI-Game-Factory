@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, Folder, House, Moon, Sun, Trash2 } from 'lucide-react';
+import { Archive, ChevronRight, Folder, House, Moon, Sun, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { TreeNode } from '../lib/types';
 import { ICON_SIZE, ICON_STROKE } from '../lib/icons';
@@ -142,10 +142,10 @@ export default function Sidebar({
     <aside className="sidebar">
       <div className="brand">
         <span className="brand-mark">
-          <Folder size={20} strokeWidth={ICON_STROKE} />
+          <Archive size={20} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </span>
         <div className="brand-text">
-          <h1>GameAssets</h1>
+          <div className="brand-name">GameAssets</div>
           <p>素材与资料库</p>
         </div>
       </div>

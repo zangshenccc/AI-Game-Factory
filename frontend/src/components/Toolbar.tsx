@@ -15,6 +15,8 @@ import { ICON_SIZE, ICON_STROKE, KIND_ICON_MAP } from '../lib/icons';
 
 interface Props {
   cwd: string;
+  folderCount: number;
+  fileCount: number;
   view: ViewMode;
   onViewChange: (view: ViewMode) => void;
   onNavigate: (path: string) => void;
@@ -30,6 +32,8 @@ interface Props {
 
 export default function Toolbar({
   cwd,
+  folderCount,
+  fileCount,
   view,
   onViewChange,
   onNavigate,
@@ -78,14 +82,14 @@ export default function Toolbar({
     return () => document.removeEventListener('mousedown', onClick);
   }, []);
 
-  const crumbs = cwd ? cwd.split('/') : [];
+  const crumbs = !showTrash && cwd ? cwd.split('/') : [];
 
   return (
     <header className="toolbar">
       <div className="toolbar-top">
-        <div className="breadcrumbs">
+        <nav className="breadcrumbs" aria-label="当前路径">
           <button
-            className={`crumb${cwd === '' ? ' active' : ''}`}
+            className={`crumb${!showTrash && cwd === '' ? ' active' : ''}`}
             onClick={() => onNavigate('')}
           >
             GameAssets
@@ -105,7 +109,7 @@ export default function Toolbar({
               </span>
             );
           })}
-        </div>
+        </nav>
 
         <div className="toolbar-actions">
           <div className="search-box" ref={boxRef}>
@@ -115,7 +119,7 @@ export default function Toolbar({
             <input
               type="search"
               value={keyword}
-              placeholder="搜索"
+              placeholder="搜索文件名或正文"
               aria-label="搜索文件名与 Markdown 正文"
               onChange={(e) => setKeyword(e.target.value)}
               onFocus={() => hits.length > 0 && setSearchOpen(true)}
@@ -145,7 +149,6 @@ export default function Toolbar({
                         setKeyword('');
                         const parent = hit.path.split('/').slice(0, -1).join('/');
                         onNavigate(parent);
-                        onRefresh();
                       }}
                     >
                       <span className="hit-icon">
@@ -176,41 +179,49 @@ export default function Toolbar({
             <RefreshCw size={ICON_SIZE} strokeWidth={ICON_STROKE} />
           </button>
 
-          {showTrash ? null : (
-            <>
-              <button className="btn btn-ghost" onClick={onMkdir}>
-                <FolderPlus size={ICON_SIZE} strokeWidth={ICON_STROKE} />
-                新建文件夹
-              </button>
-              <button className="btn btn-primary" onClick={onUploadClick}>
-                <Upload size={ICON_SIZE} strokeWidth={ICON_STROKE} />
-                上传
-              </button>
-            </>
-          )}
-
-          <div className="view-switch">
-            <button
-              className={view === 'grid' ? 'active' : ''}
-              onClick={() => onViewChange('grid')}
-              title="网格视图"
-              aria-label="网格视图"
-            >
-              <Grid2x2 size={15} strokeWidth={ICON_STROKE} />
-            </button>
-            <button
-              className={view === 'list' ? 'active' : ''}
-              onClick={() => onViewChange('list')}
-              title="列表视图"
-              aria-label="列表视图"
-            >
-              <List size={15} strokeWidth={ICON_STROKE} />
-            </button>
-          </div>
         </div>
       </div>
 
-      {selectedCount > 0 && (
+      {!showTrash && (
+        <div className="directory-header">
+          <div className="directory-heading">
+            <h1>{crumbs[crumbs.length - 1] || '全部文件'}</h1>
+            <p>{folderCount} 个文件夹 <span aria-hidden="true">·</span> {fileCount} 个文件</p>
+          </div>
+          <div className="directory-actions">
+            <div className="view-switch" aria-label="显示方式" role="group">
+              <button
+                className={view === 'grid' ? 'active' : ''}
+                onClick={() => onViewChange('grid')}
+                aria-pressed={view === 'grid'}
+                title="网格视图"
+                aria-label="网格视图"
+              >
+                <Grid2x2 size={15} strokeWidth={ICON_STROKE} />
+              </button>
+              <button
+                className={view === 'list' ? 'active' : ''}
+                onClick={() => onViewChange('list')}
+                aria-pressed={view === 'list'}
+                title="列表视图"
+                aria-label="列表视图"
+              >
+                <List size={15} strokeWidth={ICON_STROKE} />
+              </button>
+            </div>
+            <button className="btn btn-ghost" onClick={onMkdir}>
+              <FolderPlus size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+              新建文件夹
+            </button>
+            <button className="btn btn-primary" onClick={onUploadClick}>
+              <Upload size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+              上传文件
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!showTrash && selectedCount > 0 && (
         <div className="selection-bar">
           <span>已选择 {selectedCount} 项</span>
           <button className="link-btn" onClick={onClearSelection}>

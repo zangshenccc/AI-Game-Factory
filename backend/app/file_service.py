@@ -1,16 +1,20 @@
 """文件服务层：目录遍历、复制移动、回收站、搜索索引。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import time
 from pathlib import Path
+from tempfile import mkdtemp
+from threading import Lock
 from typing import Iterable, Iterator
 
 from . import safe_paths as sp
 
 # 回收站放在素材根目录内部（真实目录树），这样 Codex 也能直接看到
 TRASH_DIRNAME = ".trash"
+MUTATION_LOCK = Lock()
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".tif", ".tiff", ".avif"}
 AUDIO_EXT = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".wma", ".opus"}
@@ -64,7 +68,9 @@ def _dir_size(path: Path) -> int:
 
 
 def _trash_root() -> Path:
-    tr = sp.ROOT / TRASH_DIRNAME
+    tr = sp.ROOT.resolve() / TRASH_DIRNAME
+    if tr.is_symlink():
+        raise sp.PathSecurityError("回收站不能是符号链接")
     tr.mkdir(parents=True, exist_ok=True)
     return tr
 
@@ -148,13 +154,13 @@ def rename(rel_path: str, new_name: str) -> dict:
 def _unique_in_dir(dest_dir: Path, name: str) -> Path:
     """在目标目录内生成不冲突的名称（不覆盖已有文件）。"""
     candidate = dest_dir / name
-    if not candidate.exists():
+    if not os.path.lexists(candidate):
         return candidate
     stem = Path(name).stem
     suffix = Path(name).suffix
     for i in range(1, 1000):
         c = dest_dir / f"{stem}-{i}{suffix}"
-        if not c.exists():
+        if not os.path.lexists(c):
             return c
     raise FileExistsError("无法生成唯一文件名")
 
@@ -173,20 +179,35 @@ def _would_nest(source: Path, dest_dir: Path) -> bool:
 
 def move_many(paths: Iterable[str], dest: str) -> list[dict]:
     dest_dir = sp.resolve_within(dest)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    results = []
-    for rel in paths:
-        source = sp.resolve_within(rel)
+    sources = [sp.resolve_within(rel) for rel in paths]
+    if len(set(sources)) != len(sources):
+        raise ValueError("批量移动包含重复项目")
+    selected = set(sources)
+    for source in sources:
         if not source.exists():
-            raise FileNotFoundError(f"项目不存在: {rel}")
+            raise FileNotFoundError(f"项目不存在: {sp.to_rel_path(source)}")
         if _would_nest(source, dest_dir):
             raise ValueError("不能把项目移动到自身或其子目录中")
-        if source.parent == dest_dir:
-            results.append(file_info(source, sp.to_rel_path(source)))
-            continue
-        target = _unique_in_dir(dest_dir, source.name)
-        shutil.move(str(source), str(target))
-        results.append(file_info(target, sp.to_rel_path(target)))
+        if selected.intersection(source.parents):
+            raise ValueError("不能同时移动文件夹和其中的项目")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    moved = []
+    try:
+        for source in sources:
+            target = source
+            if source.parent != dest_dir:
+                target = _unique_in_dir(dest_dir, source.name)
+                shutil.move(str(source), str(target))
+                moved.append((source, target))
+            results.append(file_info(target, sp.to_rel_path(target)))
+    except Exception:
+        for source, target in reversed(moved):
+            if os.path.lexists(source):
+                raise FileExistsError(f"移动中断，无法安全恢复已移动项目: {sp.to_rel_path(target)}")
+            shutil.move(str(target), str(source))
+        raise
     return results
 
 
@@ -209,17 +230,6 @@ def copy_many(paths: Iterable[str], dest: str) -> list[dict]:
     return results
 
 
-def _trash_target_name(rel_path: str) -> str:
-    """放入回收站时生成条目名，保留原始相对路径以便原位恢复。
-
-    名称格式：<时间戳>_<原相对路径中的 / 替换为 __>，例如
-    `20261119-153830_游戏素材__图片__货物_烤串_01.png`。
-    """
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    flattened = rel_path.replace("/", "__")
-    return f"{stamp}_{flattened}"
-
-
 def _decode_trash_name(stored_name: str) -> tuple[str, str]:
     """从回收站条目名还原 (原相对路径, 文件名)。"""
     if "_" not in stored_name:
@@ -229,6 +239,44 @@ def _decode_trash_name(stored_name: str) -> tuple[str, str]:
     return rel, rel.rsplit("/", 1)[-1]
 
 
+def _trash_entry(trash_path: str) -> Path:
+    rel = sp.normalize_rel_path(trash_path)
+    parts = rel.split("/")
+    if len(parts) != 2 or parts[0] != TRASH_DIRNAME:
+        raise sp.PathSecurityError("只能操作回收站中的直接条目")
+    entry = _trash_root() / parts[1]
+    if entry.is_symlink():
+        raise sp.PathSecurityError("不能操作回收站中的符号链接")
+    if not entry.exists():
+        raise FileNotFoundError(f"回收站项目不存在: {rel}")
+    return entry
+
+
+def _trash_details(entry: Path) -> tuple[Path, str, float]:
+    if entry.name.startswith("entry-") and entry.is_dir():
+        metadata = json.loads((entry / "metadata.json").read_text(encoding="utf-8"))
+        payload = entry / "payload"
+        if payload.is_symlink():
+            raise sp.PathSecurityError("回收站内容不能是符号链接")
+        return payload, metadata["original_path"], metadata["deleted_at"]
+    # 旧条目用扁平文件名存储，保留原来的解码方式。
+    original_rel, _ = _decode_trash_name(entry.name)
+    return entry, original_rel, entry.stat().st_mtime
+
+
+def _trash_info(entry: Path) -> dict:
+    payload, original_rel, deleted_at = _trash_details(entry)
+    st = payload.stat()
+    return {
+        "original_path": original_rel,
+        "trash_path": sp.to_rel_path(entry),
+        "name": original_rel.rsplit("/", 1)[-1],
+        "is_dir": payload.is_dir(),
+        "size": 0 if payload.is_dir() else st.st_size,
+        "deleted_at": deleted_at,
+    }
+
+
 def move_to_trash(paths: Iterable[str]) -> list[dict]:
     tr = _trash_root()
     results = []
@@ -236,66 +284,50 @@ def move_to_trash(paths: Iterable[str]) -> list[dict]:
         source = sp.resolve_within(rel)
         if not source.exists():
             raise FileNotFoundError(f"项目不存在: {rel}")
-        if source == sp.ROOT.resolve() or sp.ROOT.resolve() not in source.parents:
-            raise ValueError("不能把素材根目录放入回收站")
-        rel_norm = sp.normalize_rel_path(rel)
-        target = _unique_in_dir(tr, _trash_target_name(rel_norm))
-        shutil.move(str(source), str(target))
-        st = target.stat()
-        results.append({
-            "original_path": rel_norm,
-            "trash_path": sp.to_rel_path(target),
-            "name": source.name,
-            "is_dir": target.is_dir(),
-            "size": 0 if target.is_dir() else st.st_size,
-            "deleted_at": time.time(),
-        })
+        if source == sp.ROOT.resolve() or source == tr or tr in source.parents:
+            raise ValueError("不能把素材根目录或回收站放入回收站")
+        entry = Path(mkdtemp(prefix="entry-", dir=tr))
+        try:
+            metadata = {"original_path": sp.to_rel_path(source), "deleted_at": time.time()}
+            (entry / "metadata.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+            source.rename(entry / "payload")
+        except Exception:
+            (entry / "metadata.json").unlink(missing_ok=True)
+            entry.rmdir()
+            raise
+        results.append(_trash_info(entry))
     return results
 
 
 def list_trash() -> list[dict]:
-    tr = _trash_root()
-    items = []
-    for entry in sorted(tr.iterdir(), key=lambda p: p.name):
-        st = entry.stat()
-        original_rel, name = _decode_trash_name(entry.name)
-        items.append({
-            "original_path": original_rel,
-            "trash_path": sp.to_rel_path(entry),
-            "name": name,
-            "is_dir": entry.is_dir(),
-            "size": 0 if entry.is_dir() else st.st_size,
-            "deleted_at": st.st_mtime,
-        })
-    return items
+    return [_trash_info(entry) for entry in sorted(_trash_root().iterdir())
+            if not entry.is_symlink()]
 
 
 def restore_from_trash(trash_path: str) -> dict:
-    """把回收站中的项目恢复到它原来的目录与名称。"""
-    source = sp.resolve_within(trash_path)
-    if not source.exists():
-        raise FileNotFoundError(f"回收站项目不存在: {trash_path}")
-
-    original_rel, original_name = _decode_trash_name(source.name)
+    """把回收站中的项目恢复到原目录，遇到同名项目时保留双方。"""
+    entry = _trash_entry(trash_path)
+    payload, original_rel, _ = _trash_details(entry)
     target = sp.resolve_within(original_rel)
+    if target == sp.ROOT.resolve() or target == entry.parent or entry.parent in target.parents:
+        raise sp.PathSecurityError("回收站恢复目标无效")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target = _unique_in_dir(target.parent, original_name)
-    shutil.move(str(source), str(target))
+    target = _unique_in_dir(target.parent, target.name)
+    payload.rename(target)
+    if payload != entry:
+        (entry / "metadata.json").unlink()
+        entry.rmdir()
     return file_info(target, sp.to_rel_path(target))
 
 
 def purge_trash(trash_path: str | None = None) -> dict:
-    tr = _trash_root()
-    if trash_path:
-        target = sp.resolve_within(trash_path)
+    if trash_path is not None:
+        targets = [_trash_entry(trash_path)]
+    else:
+        targets = [_trash_entry(f"{TRASH_DIRNAME}/{entry.name}") for entry in _trash_root().iterdir()]
+    for target in targets:
         sp.safe_delete(target)
-        return {"deleted": 1}
-    count = 0
-    for entry in list(tr.iterdir()):
-        sp.safe_delete(entry)
-        count += 1
-    return {"deleted": count}
+    return {"deleted": len(targets)}
 
 
 def delete_permanently(paths: Iterable[str]) -> int:

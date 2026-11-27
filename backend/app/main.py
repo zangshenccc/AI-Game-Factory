@@ -9,8 +9,10 @@ import mimetypes
 import os
 import re
 import time
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -74,9 +76,9 @@ def health() -> dict:
 @app.get("/api/tree")
 def get_tree(path: str = Query("")) -> dict:
     """返回目录树（懒加载：只给当前层的子目录）。"""
-    parent = sp.resolve_within(path)
     children = []
     try:
+        parent = sp.resolve_within(path)
         for entry in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
             if entry.is_dir() and entry.name != fs.TRASH_DIRNAME:
                 children.append({
@@ -84,8 +86,8 @@ def get_tree(path: str = Query("")) -> dict:
                     "path": sp.to_rel_path(entry),
                     "parent": sp.normalize_rel_path(path),
                 })
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="目录不存在")
+    except (OSError, ValueError) as exc:
+        raise http_error(exc)
     return {"path": sp.normalize_rel_path(path), "children": children}
 
 
@@ -104,7 +106,8 @@ def list_files(path: str = Query("")) -> ListResponse:
 @app.post("/api/dirs")
 def create_dir(payload: MkDirRequest) -> dict:
     try:
-        return fs.mkdir(payload.path, payload.name)
+        with fs.MUTATION_LOCK:
+            return fs.mkdir(payload.path, payload.name)
     except Exception as exc:
         raise http_error(exc)
 
@@ -112,7 +115,8 @@ def create_dir(payload: MkDirRequest) -> dict:
 @app.post("/api/rename")
 def rename_item(payload: RenameRequest) -> dict:
     try:
-        return fs.rename(payload.path, payload.new_name)
+        with fs.MUTATION_LOCK:
+            return fs.rename(payload.path, payload.new_name)
     except Exception as exc:
         raise http_error(exc)
 
@@ -120,7 +124,8 @@ def rename_item(payload: RenameRequest) -> dict:
 @app.post("/api/move")
 def move_items(payload: MoveRequest) -> list:
     try:
-        return fs.move_many(payload.paths, payload.dest)
+        with fs.MUTATION_LOCK:
+            return fs.move_many(payload.paths, payload.dest)
     except Exception as exc:
         raise http_error(exc)
 
@@ -128,7 +133,8 @@ def move_items(payload: MoveRequest) -> list:
 @app.post("/api/copy")
 def copy_items(payload: CopyRequest) -> list:
     try:
-        return fs.copy_many(payload.paths, payload.dest)
+        with fs.MUTATION_LOCK:
+            return fs.copy_many(payload.paths, payload.dest)
     except Exception as exc:
         raise http_error(exc)
 
@@ -137,11 +143,12 @@ def copy_items(payload: CopyRequest) -> list:
 def delete_items(payload: DeleteRequest) -> dict:
     """默认移入回收站；permanent=True 时永久删除。"""
     try:
-        if payload.permanent:
-            count = fs.delete_permanently(payload.paths)
-            return {"deleted": count, "permanent": True}
-        items = fs.move_to_trash(payload.paths)
-        return {"deleted": len(items), "permanent": False, "items": items}
+        with fs.MUTATION_LOCK:
+            if payload.permanent:
+                count = fs.delete_permanently(payload.paths)
+                return {"deleted": count, "permanent": True}
+            items = fs.move_to_trash(payload.paths)
+            return {"deleted": len(items), "permanent": False, "items": items}
     except Exception as exc:
         raise http_error(exc)
 
@@ -150,14 +157,16 @@ def delete_items(payload: DeleteRequest) -> dict:
 
 @app.get("/api/trash", response_model=TrashList)
 def list_trash() -> TrashList:
-    return TrashList(items=fs.list_trash())
+    with fs.MUTATION_LOCK:
+        return TrashList(items=fs.list_trash())
 
 
 @app.post("/api/trash/restore")
 def restore_trash(payload: dict = Body(...)) -> dict:
     trash_path = payload.get("trash_path", "")
     try:
-        return fs.restore_from_trash(trash_path)
+        with fs.MUTATION_LOCK:
+            return fs.restore_from_trash(trash_path)
     except Exception as exc:
         raise http_error(exc)
 
@@ -165,7 +174,8 @@ def restore_trash(payload: dict = Body(...)) -> dict:
 @app.post("/api/trash/purge")
 def purge_trash(payload: Optional[dict] = Body(default=None)) -> dict:
     try:
-        return fs.purge_trash((payload or {}).get("trash_path"))
+        with fs.MUTATION_LOCK:
+            return fs.purge_trash((payload or {}).get("trash_path"))
     except Exception as exc:
         raise http_error(exc)
 
@@ -173,28 +183,60 @@ def purge_trash(payload: Optional[dict] = Body(default=None)) -> dict:
 # ---------------- 上传 ----------------
 
 @app.post("/api/upload")
-async def upload(
+def upload(
     files: list[UploadFile] = File(...),
     path: str = Form(""),
     overwrite: bool = Form(False),
 ) -> dict:
-    dest_dir = sp.resolve_within(path)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    saved = []
-    for upload_file in files:
-        name = sp.sanitize_name(upload_file.filename or "unnamed")
-        target = dest_dir / name
-        if not overwrite and target.exists():
-            target = sp.unique_path(target)
-        data = await upload_file.read()
-        if len(data) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail=f"文件超过大小限制: {name}")
-        target.write_bytes(data)
-        saved.append(fs.file_info(target, sp.to_rel_path(target)))
+    try:
+        with fs.MUTATION_LOCK:
+            dest_dir = sp.resolve_within(path)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            saved = []
+            for upload_file in files:
+                name = sp.sanitize_name(upload_file.filename or "unnamed")
+                target = dest_dir / name
+                if target.is_symlink():
+                    raise sp.PathSecurityError("不能上传到符号链接")
+
+                temporary = None
+                try:
+                    with NamedTemporaryFile(dir=dest_dir, delete=False) as staged:
+                        temporary = Path(staged.name)
+                        size = 0
+                        while chunk := upload_file.file.read(1024 * 1024):
+                            size += len(chunk)
+                            if size > MAX_UPLOAD_BYTES:
+                                raise HTTPException(status_code=413, detail=f"文件超过大小限制: {name}")
+                            staged.write(chunk)
+
+                    if overwrite:
+                        temporary.replace(target)
+                    else:
+                        while True:
+                            target = sp.unique_path(dest_dir / name)
+                            try:
+                                os.link(temporary, target)
+                                break
+                            except FileExistsError:
+                                continue
+                    saved.append(fs.file_info(target, sp.to_rel_path(target)))
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+    except HTTPException:
+        raise
+    except (OSError, ValueError) as exc:
+        raise http_error(exc)
     return {"saved": saved}
 
 
 # ---------------- 文件读取 / 下载 ----------------
+
+def _attachment_name(path: Path) -> str:
+    encoded = quote(path.name, safe="")
+    return f"attachment; filename*=UTF-8''{encoded}"
+
 
 @app.get("/api/files/{rel_path:path}")
 def get_file(rel_path: str, download: bool = False):
@@ -209,7 +251,7 @@ def get_file(rel_path: str, download: bool = False):
     media_type, _ = mimetypes.guess_type(abs_path.name)
     headers = {}
     if download:
-        headers["Content-Disposition"] = f'attachment; filename*=UTF-8\'\'{sp.sanitize_name(abs_path.name)}'
+        headers["Content-Disposition"] = _attachment_name(abs_path)
 
     # 文本类直接内联返回，避免浏览器下载
     if media_type is None or abs_path.suffix.lower() in {".md", ".markdown", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml"}:
@@ -229,7 +271,7 @@ def download_file(rel_path: str):
     return FileResponse(
         abs_path,
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename*=UTF-8\'\'{sp.sanitize_name(abs_path.name)}'},
+        headers={"Content-Disposition": _attachment_name(abs_path)},
     )
 
 
@@ -252,7 +294,8 @@ def preview_file(rel_path: str):
 @app.post("/api/save")
 def save_file(payload: SaveDocRequest) -> dict:
     try:
-        return pv.write_document(payload.path, payload.content, payload.create)
+        with fs.MUTATION_LOCK:
+            return pv.write_document(payload.path, payload.content, payload.create)
     except Exception as exc:
         raise http_error(exc)
 

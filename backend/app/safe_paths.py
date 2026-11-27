@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import unicodedata
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
 
 # Windows 保留设备名
 _WINDOWS_RESERVED = {
@@ -50,8 +50,8 @@ def normalize_rel_path(rel: str | None) -> str:
     raw = str(rel).replace("\\", "/").strip()
     if not raw or raw == ".":
         return ""
-    # 去掉开头的斜杠
-    raw = raw.lstrip("/")
+    if raw.startswith("/") or PureWindowsPath(raw).drive:
+        raise PathSecurityError("必须使用素材目录内的相对路径")
     parts: list[str] = []
     for part in raw.split("/"):
         if part in ("", "."):
@@ -108,13 +108,13 @@ def sanitize_name(name: str) -> str:
 
 def unique_path(target: Path) -> Path:
     """若目标已存在，追加 -1 / -2 … 直到不冲突。"""
-    if not target.exists():
+    if not os.path.lexists(target):
         return target
     stem, suffix = target.stem, target.suffix
     parent = target.parent
     for i in range(1, 1000):
         candidate = parent / f"{stem}-{i}{suffix}"
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
     raise PathSecurityError("无法生成唯一文件名")
 

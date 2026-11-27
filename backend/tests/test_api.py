@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -392,3 +393,82 @@ class TestTree:
         r = client.get("/api/tree", params={"path": "历史资料"})
         names = [c["name"] for c in r.json()["children"]]
         assert names == ["金融数据"]
+
+
+class TestFileOperationRegressions:
+    def test_download_unicode_name(self, client, assets_root):
+        name = "灯笼 01.png"
+        (assets_root / name).write_bytes(b"image")
+        encoded = quote(name)
+        for url in (f"/api/download/{encoded}", f"/api/files/{encoded}?download=true"):
+            response = client.get(url)
+            assert response.status_code == 200
+            assert response.content == b"image"
+            assert response.headers["content-disposition"] == f"attachment; filename*=UTF-8''{encoded}"
+
+    def test_upload_does_not_follow_file_alias(self, client, assets_root):
+        target = assets_root / "original.txt"
+        target.write_bytes(b"original")
+        (assets_root / "alias.txt").symlink_to(target.name)
+        response = client.post("/api/upload", files={"files": ("alias.txt", b"new")},
+                               data={"overwrite": "true"})
+        assert response.status_code == 400
+        assert target.read_bytes() == b"original"
+        assert (assets_root / "alias.txt").is_symlink()
+
+    def test_restore_preserves_double_underscores_and_conflicts(self, client, assets_root):
+        folder = assets_root / "美术__原图"
+        folder.mkdir()
+        original = folder / "草地__背景.md"
+        original.write_text("first", encoding="utf-8")
+        client.post("/api/delete", json={"paths": ["美术__原图/草地__背景.md"]})
+        original.write_text("second", encoding="utf-8")
+        client.post("/api/delete", json={"paths": ["美术__原图/草地__背景.md"]})
+        entries = client.get("/api/trash").json()["items"]
+        assert [item["original_path"] for item in entries] == ["美术__原图/草地__背景.md"] * 2
+        for item in entries:
+            assert client.post("/api/trash/restore", json={"trash_path": item["trash_path"]}).status_code == 200
+        assert {p.read_text(encoding="utf-8") for p in folder.iterdir()} == {"first", "second"}
+
+    def test_legacy_trash_entry_can_still_be_restored(self, client, assets_root):
+        trash = assets_root / ".trash"
+        trash.mkdir()
+        (trash / "20261124-120000_资料__旧稿.md").write_text("legacy", encoding="utf-8")
+        item = client.get("/api/trash").json()["items"][0]
+        response = client.post("/api/trash/restore", json={"trash_path": item["trash_path"]})
+        assert response.status_code == 200
+        assert (assets_root / "资料/旧稿.md").read_text(encoding="utf-8") == "legacy"
+
+    def test_trash_actions_require_an_entry_reference(self, client, assets_root):
+        existing = assets_root / "draft.md"
+        existing.write_text("draft", encoding="utf-8")
+        for action in ("purge", "restore"):
+            response = client.post(f"/api/trash/{action}", json={"trash_path": "draft.md"})
+            assert response.status_code == 400
+        assert existing.read_text(encoding="utf-8") == "draft"
+
+    def test_batch_move_missing_item_leaves_all_sources_in_place(self, client, assets_root):
+        first = assets_root / "first.txt"
+        first.write_text("first", encoding="utf-8")
+        response = client.post("/api/move", json={"paths": [first.name, "missing.txt"], "dest": "dest"})
+        assert response.status_code == 404
+        assert first.is_file()
+        assert not (assets_root / "dest").exists()
+
+    def test_batch_move_rolls_back_when_second_move_fails(self, client, assets_root, monkeypatch):
+        from app import file_service
+        first, second = [assets_root / name for name in ("first.txt", "second.txt")]
+        for source in (first, second):
+            source.write_text(source.name, encoding="utf-8")
+        move = file_service.shutil.move
+
+        def fail_second(source, target):
+            if Path(source) == second:
+                raise OSError("simulated move failure")
+            return move(source, target)
+
+        monkeypatch.setattr(file_service.shutil, "move", fail_second)
+        response = client.post("/api/move", json={"paths": [first.name, second.name], "dest": "dest"})
+        assert response.status_code == 500
+        assert all(source.is_file() for source in (first, second))
+        assert list((assets_root / "dest").iterdir()) == []

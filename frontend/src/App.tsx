@@ -324,12 +324,18 @@ export default function App() {
       <main className="main">
         <Toolbar
           cwd={cwd}
+          folderCount={listing.folders.length}
+          fileCount={listing.files.length}
           view={view}
           onViewChange={setView}
-          onNavigate={setCwd}
+          onNavigate={(path) => {
+            setCwd(path);
+            setShowTrash(false);
+            setActive(null);
+          }}
           onMkdir={handleMkdir}
           onUploadClick={() => fileInputRef.current?.click()}
-          onRefresh={refresh}
+          onRefresh={showTrash ? loadTrash : refresh}
           showTrash={showTrash}
           selectedCount={selected.size}
           onDeleteSelected={() => handleDelete(selectedItems)}
